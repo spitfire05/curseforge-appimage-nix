@@ -9,9 +9,9 @@
   }: let
     appimage = rec {
       pname = "curseforge";
-      version = "1.328.0-43478.43478";
+      version = "1.330.1-44697.44697";
       url = "https://curseforge.overwolf.com/downloads/curseforge-latest-linux.AppImage";
-      sha256 = "0k732y9mzamizarmvlz7367msh3g194gphm1p4jrxswqg6ybj89r";
+      sha256 = "0kpybdhfm9x2jb856mlccrbwkl6hr8wkawlas402cmqwfivcp5vw";
       desktopEntry = {
         name = "CurseForge";
         comment = "CurseForge desktop app";
