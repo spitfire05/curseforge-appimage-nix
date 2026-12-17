@@ -7,7 +7,15 @@
 
   appimageFile = pkgs.fetchurl {
     url = appimage.url;
-    sha256 = appimage.sha256;
+    hash = appimage.hash;
+  };
+
+  # AppImage contents: the unpacked AppImage tree. Icons come from here, and
+  # the Updater reads X-AppImage-Version from its embedded desktop file.
+  contents = pkgs.appimageTools.extract {
+    inherit pname;
+    version = appimage.version;
+    src = appimageFile;
   };
 
   desktopFile = pkgs.makeDesktopItem {
@@ -19,18 +27,6 @@
     terminal = false;
     categories = desktopEntry.categories;
   };
-
-  icons =
-    pkgs.runCommand "${pname}-icons" {
-      nativeBuildInputs = with pkgs; [binutils squashfsTools];
-      src = appimageFile;
-      inherit pname;
-    } ''
-      offset=$(LC_ALL=C readelf -h "$src" | awk 'NR==13{e_shoff=$5} NR==18{e_shentsize=$5} NR==19{e_shnum=$5} END{print e_shoff+e_shentsize*e_shnum}')
-      mkdir -p "$out/share/icons"
-      unsquashfs -q -o "$offset" -d "$TMPDIR/sq" "$src" "usr/share/icons/hicolor/*/apps/$pname.png" || true
-      [ -d "$TMPDIR/sq/usr/share/icons/hicolor" ] && cp -r "$TMPDIR/sq/usr/share/icons/hicolor" "$out/share/icons/"
-    '';
 in
   pkgs.stdenv.mkDerivation {
     pname = appimage.pname;
@@ -45,11 +41,15 @@ in
     dontBuild = true;
 
     installPhase = ''
-        runHook preInstall
+      runHook preInstall
 
-        install -Dm755 ${appimageFile} "$out/share/${pname}/${pname}.AppImage"
+      install -Dm755 ${appimageFile} "$out/share/${pname}/${pname}.AppImage"
 
-        cp -r ${icons}/share/icons "$out/share" 2>/dev/null || true
+      hicolor=${contents}/usr/share/icons/hicolor
+      for icon in "$hicolor"/*/apps/${pname}.png; do
+        [ -e "$icon" ] || continue
+        install -Dm644 "$icon" "$out/share/icons/hicolor/''${icon#"$hicolor"/}"
+      done
 
       # AppImage is executed through `nixpkgs#appimage-run`, which
       # handles extracting/mounting the archive at runtime.
@@ -57,12 +57,14 @@ in
         "$out/bin/${pname}" \
         --add-flags "$out/share/${pname}/${pname}.AppImage"
 
-        # XDG desktop entry (discovered via $XDG_DATA_DIRS).
-        install -Dm644 ${desktopFile}/share/applications/${pname}.desktop \
-          "$out/share/applications/${pname}.desktop"
+      # XDG desktop entry (discovered via $XDG_DATA_DIRS).
+      install -Dm644 ${desktopFile}/share/applications/${pname}.desktop \
+        "$out/share/applications/${pname}.desktop"
 
-        runHook postInstall
+      runHook postInstall
     '';
+
+    passthru = {inherit contents;};
 
     meta = {
       license = pkgs.lib.licenses.unfree;

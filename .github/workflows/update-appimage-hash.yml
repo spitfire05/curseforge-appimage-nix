@@ -1,8 +1,8 @@
 name: "Update AppImage hash"
 
 on:
-  # Keep the pinned sha256 in sync with the version-less upstream URL,
-  # otherwise `nix build` fails as soon as CurseForge ships a new AppImage.
+  # Keep pin.json in sync with the version-less upstream URL, otherwise
+  # `nix build` fails as soon as CurseForge ships a new AppImage.
   schedule:
     - cron: '0 5 * * *'
   workflow_dispatch:
@@ -26,116 +26,48 @@ jobs:
           extra_nix_config: |
             experimental-features = nix-command flakes
 
-      - name: Prefetch upstream hash
-        id: prefetch
-        run: |
-          set -euo pipefail
+      # Rewrites pin.json (hash + version) or leaves it untouched.
+      - name: Run the Updater
+        run: nix run .#update
 
-          url="$(nix eval --raw .#appimage.url)"
-          json="$(nix store prefetch-file --name "$(basename "$url")" \
-            --hash-type sha256 --json "$url")"
-
-          store_path="$(echo "$json" | jq -r .storePath)"
-
-          # `sha256-<base64>` (SRI) -> nix base32, as used by `fetchurl`.
-          hash="$(nix hash convert --to nix32 "$(echo "$json" | jq -r .hash)")"
-          hash="${hash#sha256-}"
-
-          {
-            echo "url=$url"
-            echo "hash=$hash"
-            echo "store_path=$store_path"
-          } >>"$GITHUB_OUTPUT"
-
-          echo "Upstream: $url"
-          echo "sha256:   $hash"
-          echo "Store path: $store_path"
-
-      - name: Compare with pinned hash
+      - name: Compare with the committed pin
         id: compare
         run: |
           set -euo pipefail
 
-          current="$(nix eval --raw .#appimage.sha256)"
-          upstream="${{ steps.prefetch.outputs.hash }}"
-
-          if [ "$current" = "$upstream" ]; then
+          if git diff --quiet -- pin.json; then
             changed=false
-            echo "Upstream hash matches flake.nix, nothing to do."
+            echo "Upstream matches pin.json, nothing to do."
           else
             changed=true
-            echo "flake.nix is out of date, updating the pin."
+            git diff -- pin.json
           fi
+
+          old_hash="$(git show HEAD:pin.json | jq -r .hash)"
+          old_version="$(git show HEAD:pin.json | jq -r .version)"
+          new_hash="$(jq -r .hash pin.json)"
+          new_version="$(jq -r .version pin.json)"
+          url="$(jq -r .url pin.json)"
 
           {
             echo "changed=$changed"
-            echo "old=$current"
-            echo "new=$upstream"
+            echo "old_hash=$old_hash"
+            echo "new_hash=$new_hash"
+            echo "old_version=$old_version"
+            echo "new_version=$new_version"
+            echo "url=$url"
           } >>"$GITHUB_OUTPUT"
 
           {
-            echo "### AppImage hash"
+            echo "### AppImage pin"
             echo
-            echo "| | sha256 |"
-            echo "| --- | --- |"
-            echo "| flake.nix | \`$current\` |"
-            echo "| upstream | \`$upstream\` |"
+            echo "| | version | hash |"
+            echo "| --- | --- | --- |"
+            echo "| committed | \`$old_version\` | \`$old_hash\` |"
+            echo "| upstream | \`$new_version\` | \`$new_hash\` |"
           } >>"$GITHUB_STEP_SUMMARY"
 
-      - name: Extract version
-        if: steps.compare.outputs.changed == 'true'
-        id: version
-        run: |
-          set -euo pipefail
-          store="${{ steps.prefetch.outputs.store_path }}"
-          bin=$(nix build --no-link --print-out-paths nixpkgs#binutils.out | tail -1)/bin
-          sq=$(nix build --no-link --print-out-paths nixpkgs#squashfsTools | tail -1)/bin
-          offset=$(LC_ALL=C "$bin"/readelf -h "$store" | awk 'NR==13{e_shoff=$5} NR==18{e_shentsize=$5} NR==19{e_shnum=$5} END{print e_shoff+e_shentsize*e_shnum}')
-          mkdir -p /tmp/sq
-          "$sq"/unsquashfs -q -o "$offset" -d /tmp/sq "$store" "curseforge.desktop" || true
-          ver=$(grep "^X-AppImage-Version=" /tmp/sq/curseforge.desktop | head -1 | cut -d= -f2)
-          rm -rf /tmp/sq
-          [ -n "$ver" ] || { echo "::error::could not extract X-AppImage-Version"; exit 1; }
-          echo "version=$ver" >>"$GITHUB_OUTPUT"
-
-      - name: Update flake.nix
-        if: steps.compare.outputs.changed == 'true'
-        run: |
-          set -euo pipefail
-
-          old="${{ steps.compare.outputs.old }}"
-          new="${{ steps.compare.outputs.new }}"
-
-          if [ "$(grep -cF "$old" flake.nix)" -ne 1 ]; then
-            echo "::error::expected exactly one occurrence of the old hash in flake.nix"
-            exit 1
-          fi
-
-          sed -i "s/$old/$new/" flake.nix
-
-          v="${{ steps.version.outputs.version }}"
-          if [ "$(grep -c 'version = "' flake.nix)" -ne 1 ]; then
-            echo "::error::expected exactly one version = \"...\" in flake.nix"
-            exit 1
-          fi
-          sed -i 's|version = "[^"]*"|version = "'"$v"'"|' flake.nix
-
-          # Guard against the pin silently not sticking (wrong attr path, ...).
-          patched="$(nix eval --raw .#appimage.sha256)"
-          if [ "$patched" != "$new" ]; then
-            echo "::error::flake.nix evaluates .#appimage.sha256 to $patched, expected $new"
-            exit 1
-          fi
-          patchedv="$(nix eval --raw .#appimage.version)"
-          if [ "$patchedv" != "$v" ]; then
-            echo "::error::flake.nix evaluates .#appimage.version to $patchedv, expected $v"
-            exit 1
-          fi
-
-          git diff -- flake.nix
-
-
-      - name: Build with the new hash
+      - name: Build with the new pin
         if: steps.compare.outputs.changed == 'true'
         env:
           NIXPKGS_ALLOW_UNFREE: 1
@@ -148,16 +80,15 @@ jobs:
           token: ${{ secrets.GITHUB_TOKEN }}
           branch: automation/update-appimage-hash
           delete-branch: false # reused by the next daily run
-          add-paths: flake.nix
-          commit-message: 'chore(flake): update curseforge AppImage pin'
+          add-paths: pin.json
+          commit-message: 'chore: update curseforge AppImage pin'
           title: 'chore: update curseforge AppImage pin'
           body: |
-            The upstream AppImage changed, so the pinned hash no longer matches.
+            The upstream AppImage changed, so pin.json was refreshed by `nix run .#update`.
 
-            - sha256: `${{ steps.compare.outputs.old }}` -> `${{ steps.compare.outputs.new }}`
-            - version: `${{ steps.version.outputs.version }}` (from X-AppImage-Version)
-            - prefetched from `${{ steps.prefetch.outputs.url }}`
-            - store path: `${{ steps.prefetch.outputs.store_path }}`
+            - version: `${{ steps.compare.outputs.old_version }}` -> `${{ steps.compare.outputs.new_version }}` (from X-AppImage-Version)
+            - hash: `${{ steps.compare.outputs.old_hash }}` -> `${{ steps.compare.outputs.new_hash }}`
+            - prefetched from `${{ steps.compare.outputs.url }}`
 
             Opened by `.github/workflows/update-appimage-hash.yml`. Note that pull
             requests created with the default `GITHUB_TOKEN` do not trigger the
