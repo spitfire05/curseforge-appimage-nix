@@ -7,11 +7,12 @@
     self,
     nixpkgs,
   }: let
+    # The Pin (url, version, hash) is data, rewritten only by `nix run .#update`.
+    pin = builtins.fromJSON (builtins.readFile ./pin.json);
+
     appimage = rec {
       pname = "curseforge";
-      version = "1.330.1-44697.44697";
-      url = "https://curseforge.overwolf.com/downloads/curseforge-latest-linux.AppImage";
-      sha256 = "0kpybdhfm9x2jb856mlccrbwkl6hr8wkawlas402cmqwfivcp5vw";
+      inherit (pin) version url hash;
       desktopEntry = {
         name = "CurseForge";
         comment = "CurseForge desktop app";
@@ -33,12 +34,23 @@
 
     pkgsFor = system: nixpkgs.legacyPackages.${system};
   in {
-    appimage = appimage;
+    formatter = eachSystem (system: (pkgsFor system).alejandra);
 
-    formatter = eachSystem (system: nixpkgs.legacyPackages.${system}.alejandra);
+    packages = eachSystem (system: rec {
+      default = mkPackage (pkgsFor system) appimage;
+      # AppImage contents: the unpacked AppImage tree.
+      contents = default.contents;
+    });
 
-    packages = eachSystem (system: {
-      default = mkPackage nixpkgs.legacyPackages.${system} appimage;
+    apps = eachSystem (system: {
+      update = {
+        type = "app";
+        program = "${import ./nix/update.nix {
+          pkgs = pkgsFor system;
+          inherit appimage;
+        }}/bin/update";
+        meta.description = "Refresh pin.json from the upstream AppImage";
+      };
     });
 
     overlays.default = final: _prev: {
